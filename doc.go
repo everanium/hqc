@@ -12,7 +12,10 @@
 //     (ek_KEM) and ciphertexts (u).
 //   - Unified division-free constant-time 192-bit fixed-point Robert Floyd
 //     support sampling paired with non-power-of-two Batcher odd-even merge
-//     sorting and constant-time word scatter across KeyGen, Encaps, and Decaps.
+//     sorting and hybrid constant-time Step 3 word scatter (9/10-stage
+//     512/1024-slot coalesced monotone Nassimi-Sahni butterfly routing on
+//     purego and arm64 NEON; 100% register-resident ZMM/YMM/XMM word
+//     accumulators on x86-64 SIMD tiers) across KeyGen, Encaps, and Decaps.
 //
 // All primitives execute in constant time with respect to secret inputs and
 // scrub temporary stack buffers, pooled scratch arenas, SIMD vector registers,

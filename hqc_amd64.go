@@ -593,7 +593,7 @@ func reduceCyclicFast(out, prod []uint64, wCount, nBits int) {
 	out[vWords] &= topMask
 }
 
-func dispatchScatterSupportCT(words []uint64, wIdx []uint32, bitMask []uint64) {
+func dispatchScatterSupportCT(words []uint64, wIdx []uint32, bitMask []uint64, sc *kemScratch) {
 	if len(words) == 0 {
 		return
 	}
@@ -609,7 +609,7 @@ func dispatchScatterSupportCT(words []uint64, wIdx []uint32, bitMask []uint64) {
 	case TierPCLMUL:
 		scatterSupportCTPCLMUL(&words[0], len(words), &wIdx[0], &bitMask[0], len(wIdx))
 	default:
-		scatterSupportCTPureGo(words, wIdx, bitMask)
+		scatterSupportCTPureGo(words, wIdx, bitMask, sc)
 		clobberScratchGPRs()
 	}
 }

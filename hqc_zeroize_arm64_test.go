@@ -107,6 +107,40 @@ func testHQCArchAsmKernels(t *testing.T, tier string, res *[hqcTotalWords]uint64
 		t.Fatalf("[%s] scatterSupportCTARM64 leaked word %#016x at offset %d", tier, word, off)
 	}
 
+	bfMask := new([512]uint64)
+	bfTag := new([512]uint32)
+	bfExp := new([277]uint64)
+	bfOut := new([277]uint64)
+	for i := 0; i < 512; i++ {
+		bfTag[i] = bfInvalidTag
+	}
+	for i := 0; i < 66; i++ {
+		d := uint32(i * 4)
+		val := uint64(0x3C5A9669A5C3F00F) ^ (uint64(i+5) * 0x9E3779B97F4A7C15)
+		bfTag[i] = d
+		bfMask[i] = val
+		bfExp[d] = val
+	}
+	targetsBF := u64SliceToNonZeroWords(bfExp[:])
+	if written := captureHQCFrameAndRegResidue(func() {
+		scatterButterflyARM64(&bfOut[0], len(bfOut), &bfMask[0], &bfTag[0], 9, 66)
+	}, res); written == 0 {
+		t.Fatalf("[%s] scatterButterflyARM64: probe missed stack window", tier)
+	}
+	for i := range bfOut {
+		if bfOut[i] != bfExp[i] {
+			t.Fatalf("[%s] scatterButterflyARM64 output mismatch at %d: got %#x, want %#x", tier, i, bfOut[i], bfExp[i])
+		}
+	}
+	for i := range bfMask {
+		if bfMask[i] != 0 || bfTag[i] != 0 {
+			t.Fatalf("[%s] scatterButterflyARM64 failed to wipe scratch slot %d (mask=%#x tag=%#x)", tier, i, bfMask[i], bfTag[i])
+		}
+	}
+	if word, off, found := scanForHQCWords(res, targetsBF); found {
+		t.Fatalf("[%s] scatterButterflyARM64 leaked word %#016x at offset %d", tier, word, off)
+	}
+
 	inKec := new([25]uint64)
 	stKec := new([25]uint64)
 	for i := 0; i < 25; i++ {

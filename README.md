@@ -14,7 +14,7 @@
 - **HQC v5.1 Parameters & Stateful FIPS 202 Schedule**: Implements HQC-1, HQC-3, and HQC-5 over binary cyclic rings GF(2)[X]/(X^n - 1) (n in {17,669, 35,851, 57,637}), domain-separated G (SHA3-512 with suffix `0x00`), H (SHA3-256 with suffix `0x01`), I (SHA3-512 with suffix `0x02`), and J (SHA3-256 with suffix `0x03`), and sequential stateful SHAKE256 streams (`ctx_kem`, `ctx_dk` squeezing (y, x), `ctx_ek` squeezing h, and `ctx_theta` squeezing (r2, e, r1)).
 - **Coset-Equivariant Dup_m-RM(1,7) Decoding**: Accumulates {+1, -1} Green-Machine sums over LSB-first RM(1,7) generator masks (`0xAA`, `0xCC`, `0xF0`, `0xFF00`, `0xFFFF0000`, `0xFFFFFFFF00000000`) and ranks 128-point Fast Hadamard lanes via an 8-bit information-set XOR mask projected from coordinates {0, 1, 2, 4, 8, 16, 32, 64} of repetition 0, guaranteeing `Decode(c_b ^ e) = b ^ Decode(e)` across all 256 codewords.
 - **Trailing-Bit Canonicality**: `ParsePublicKey*` and `Encaps*` reject public keys with non-zero unused high bits in the trailing byte of s (`0xE0`, `0xF8`, `0xE0`), while `Decaps*` masks u to n bits prior to u * y mod (X^n - 1) and folds raw-wire trailing-bit canonicality into constant-time Fujisaki-Okamoto implicit rejection.
-- **Unified 192-Bit Constant-Time Sampling, Hardware Dispatch & Zeroization**: Replaces secret-dependent rejection loops and 32-bit biased fixed-weight sampling with 192-bit fixed-point `multiplyHigh192` (24 * omega bytes per vector, zero hardware DIV instructions), omega-sized Batcher odd-even merge sorting, and SIMD/GPR constant-time word scatter. Dispatches automatically across `avx512` (AVX-512 with 9-VPCLMULQDQ hierarchical Karatsuba 8x8-word leaves and GFNI), `avx2` (AVX2 + PCLMULQDQ / VEX-256 VPCLMULQDQ + GFNI), `pclmul` (SSE4.1 + PCLMULQDQ), `arm64` (NEON + PMULL), and portable 64-bit `purego`. All assembly kernels (`NOSPLIT`, 0-byte frames), value-struct FIPS 202 sponges, and `sync.Pool` arenas scrub working state, stack frames, vector registers, and scratch GPRs before returning (0 allocs/op steady-state on pre-parsed and seed-based paths).
+- **Unified 192-Bit Constant-Time Sampling, Hardware Dispatch & Zeroization**: Samples fixed-weight supports via 192-bit fixed-point `multiplyHigh192` (24 * omega bytes per vector, zero hardware DIV instructions), omega-sized Batcher odd-even merge sorting, and hybrid microarchitectural Step 3 constant-time word scatter: on `purego` and `arm64` NEON, sorted `(wIdx, bitMask)` pairs route through a 9/10-stage (`512`/`1024`-slot) coalesced monotone Nassimi-Sahni butterfly routing network (backward adjacent-word coalescing, LSB-first barrel stream compaction, and MSB-to-LSB butterfly expansion with `O(omega)` upper-half pruning when `half >= omega`); on `x86-64` SIMD tiers (`avx512` 16-word `Loop16`, `avx2` 8-word `Loop8`, `pclmul` 4-word `Loop4`), Step 3 executes 100% register-resident inside `ZMM`/`YMM`/`XMM` accumulators, avoiding 12–16 KiB L1D scratch-buffer allocation, store-to-load forwarding traffic, and buffer-zeroization overhead while preserving bit-identical output across all tiers. Dispatches automatically across `avx512` (AVX-512 with 9-VPCLMULQDQ hierarchical Karatsuba 8x8-word leaves and GFNI), `avx2` (AVX2 + PCLMULQDQ / VEX-256 VPCLMULQDQ + GFNI), `pclmul` (SSE4.1 + PCLMULQDQ), `arm64` (NEON + PMULL), and portable 64-bit `purego`. All assembly kernels (`NOSPLIT`, 0-byte frames), value-struct FIPS 202 sponges, and `sync.Pool` arenas scrub working state, stack frames, vector registers, and scratch GPRs before returning (0 allocs/op steady-state on pre-parsed and seed-based paths).
 
 ---
 
@@ -53,47 +53,49 @@ Single-goroutine latency in microseconds (µs/op, measured via `go test -bench=.
 
 | Operation | `purego` (µs) | `pclmul` (µs) | `avx2` (µs) | `avx512` (µs) | Speedup (`avx512` vs `purego`) |
 | :--- | ---: | ---: | ---: | ---: | :---: |
-| **HQC-1 KeyGen** | 358.3 | 50.3 | 41.5 | **32.3** | 11.1x |
-| **HQC-1 Encaps (`PublicKey1`)** | 691.2 | 79.7 | 64.6 | **48.6** | 14.2x |
-| **HQC-1 Encaps (raw pk bytes)** | 722.1 | 95.3 | 77.1 | **59.9** | 12.1x |
-| **HQC-1 Decaps (`ExpandedSecretKey1`)** | 1,142.8 | 134.0 | 96.8 | **71.7** | 15.9x |
-| **HQC-1 DecapsFromSeed** | 1,506.1 | 192.5 | 144.4 | **108.7** | 13.9x |
-| **HQC-3 KeyGen** | 1,067.5 | 118.4 | 92.8 | **70.2** | 15.2x |
-| **HQC-3 Encaps (`PublicKey3`)** | 2,019.2 | 192.2 | 150.8 | **109.1** | 18.5x |
-| **HQC-3 Encaps (raw pk bytes)** | 2,109.0 | 227.7 | 175.7 | **131.3** | 16.1x |
-| **HQC-3 Decaps (`ExpandedSecretKey3`)** | 3,147.8 | 302.0 | 228.1 | **163.8** | 19.2x |
-| **HQC-3 DecapsFromSeed** | 4,297.7 | 436.1 | 326.8 | **241.9** | 17.8x |
-| **HQC-5 KeyGen** | 2,369.5 | 241.2 | 183.1 | **138.6** | 17.1x |
-| **HQC-5 Encaps (`PublicKey5`)** | 4,578.0 | 406.4 | 311.1 | **222.3** | 20.6x |
-| **HQC-5 Encaps (raw pk bytes)** | 4,654.1 | 471.7 | 352.8 | **254.5** | 18.3x |
-| **HQC-5 Decaps (`ExpandedSecretKey5`)** | 7,187.3 | 640.3 | 476.0 | **330.8** | 21.7x |
-| **HQC-5 DecapsFromSeed** | 9,576.8 | 910.2 | 667.9 | **479.0** | 20.0x |
-| `PolyMulMod` (HQC-1 / 3 / 5) | 310.2 / 933.1 / 2,149.7 | 17.7 / 52.6 / 129.8 | 13.8 / 40.9 / 100.9 | **9.4 / 27.7 / 71.1** | 30.2x–33.7x |
-| `FHT128Decode` (HQC-1 / 3 / 5) | 47.5 / 69.4 / 112.3 | 5.7 / 8.0 / 13.1 | 1.8 / 2.4 / 3.8 | **1.3 / 1.7 / 2.7** | 36.5x–41.6x |
-| `RSDecodeCT` (HQC-1 / 3 / 5) | 77.0 / 96.6 / 275.3 | 13.9 / 16.1 / 37.3 | 0.67 / 0.72 / 1.22 | **0.74 / 0.78 / 1.31** | 104.1x–210.2x |
+| **HQC-1 KeyGen** | 352.4 | 50.1 | 41.2 | **31.6** | 11.2x |
+| **HQC-1 Encaps (`PublicKey1`)** | 679.4 | 78.4 | 62.4 | **48.1** | 14.1x |
+| **HQC-1 Encaps (raw pk bytes)** | 695.9 | 94.6 | 76.8 | **59.2** | 11.8x |
+| **HQC-1 Decaps (`ExpandedSecretKey1`)** | 1,127.7 | 131.7 | 93.8 | **71.6** | 15.8x |
+| **HQC-1 DecapsFromSeed** | 1,486.2 | 192.1 | 142.4 | **108.7** | 13.7x |
+| **HQC-3 KeyGen** | 1,012.1 | 116.8 | 92.6 | **69.2** | 14.6x |
+| **HQC-3 Encaps (`PublicKey3`)** | 1,984.0 | 191.8 | 147.0 | **109.1** | 18.2x |
+| **HQC-3 Encaps (raw pk bytes)** | 2,002.6 | 221.8 | 174.8 | **130.7** | 15.3x |
+| **HQC-3 Decaps (`ExpandedSecretKey3`)** | 3,103.2 | 300.7 | 221.4 | **163.3** | 19.0x |
+| **HQC-3 DecapsFromSeed** | 4,118.5 | 432.9 | 327.0 | **241.3** | 17.1x |
+| **HQC-5 KeyGen** | 2,240.9 | 236.8 | 181.6 | **131.2** | 17.1x |
+| **HQC-5 Encaps (`PublicKey5`)** | 4,460.3 | 408.2 | 307.8 | **219.6** | 20.3x |
+| **HQC-5 Encaps (raw pk bytes)** | 4,509.3 | 456.8 | 351.3 | **254.8** | 17.7x |
+| **HQC-5 Decaps (`ExpandedSecretKey5`)** | 7,022.3 | 644.6 | 466.1 | **329.3** | 21.3x |
+| **HQC-5 DecapsFromSeed** | 9,377.1 | 898.6 | 668.1 | **481.1** | 19.5x |
+| `PolyMulMod` (HQC-1 / 3 / 5) | 310.9 / 946.2 / 2,156.5 | 17.5 / 52.4 / 128.9 | 13.7 / 40.9 / 102.1 | **9.2 / 27.0 / 67.4** | 32.0x–35.0x |
+| `FHT128Decode` (HQC-1 / 3 / 5) | 47.6 / 69.6 / 111.9 | 5.7 / 8.0 / 12.8 | 1.8 / 2.4 / 3.8 | **1.3 / 1.7 / 2.7** | 36.6x–41.4x |
+| `RSDecodeCT` (HQC-1 / 3 / 5) | 76.8 / 96.3 / 273.3 | 13.7 / 15.8 / 35.6 | 0.67 / 0.72 / 1.21 | **0.74 / 0.78 / 1.31** | 103.8x–208.6x |
+| `ScatterSupport` (HQC-1 / 3 / 5) | 6.58 / 13.05 / 14.43 | 4.12 / 12.19 / 25.41 | 2.02 / 5.92 / 12.43 | **1.23 / 3.66 / 7.62** | 1.9x–5.3x |
 
 ### 2. ARM64 — AWS Graviton4 (c8g.4xlarge, Neoverse-V2, linux/arm64)
 
 | Operation | `purego` (µs) | `arm64` NEON + PMULL (µs) | Speedup (`arm64` vs `purego`) |
 | :--- | ---: | ---: | :---: |
-| **HQC-1 KeyGen** | 401.6 | **67.2** | 6.0x |
-| **HQC-1 Encaps (`PublicKey1`)** | 778.5 | **97.4** | 8.0x |
-| **HQC-1 Encaps (raw pk bytes)** | 793.1 | **127.3** | 6.2x |
-| **HQC-1 Decaps (`ExpandedSecretKey1`)** | 1,283.1 | **170.9** | 7.5x |
-| **HQC-1 DecapsFromSeed** | 1,690.9 | **247.0** | 6.8x |
-| **HQC-3 KeyGen** | 1,170.5 | **146.1** | 8.0x |
-| **HQC-3 Encaps (`PublicKey3`)** | 2,287.2 | **226.8** | 10.1x |
-| **HQC-3 Encaps (raw pk bytes)** | 2,315.1 | **271.7** | 8.5x |
-| **HQC-3 Decaps (`ExpandedSecretKey3`)** | 3,548.9 | **369.0** | 9.6x |
-| **HQC-3 DecapsFromSeed** | 4,732.5 | **542.0** | 8.7x |
-| **HQC-5 KeyGen** | 2,642.4 | **286.7** | 9.2x |
-| **HQC-5 Encaps (`PublicKey5`)** | 5,203.8 | **478.7** | 10.9x |
-| **HQC-5 Encaps (raw pk bytes)** | 5,254.9 | **557.7** | 9.4x |
-| **HQC-5 Decaps (`ExpandedSecretKey5`)** | 8,108.7 | **749.8** | 10.8x |
-| **HQC-5 DecapsFromSeed** | 10,771.6 | **1,076.8** | 10.0x |
-| `PolyMulMod` (HQC-1 / 3 / 5) | 351.0 / 1,052.9 / 2,429.5 | **19.6 / 56.9 / 140.0** | 17.4x–18.5x |
-| `FHT128Decode` (HQC-1 / 3 / 5) | 45.0 / 62.3 / 100.1 | **4.4 / 6.3 / 10.2** | 9.8x–10.2x |
-| `RSDecodeCT` (HQC-1 / 3 / 5) | 92.4 / 115.4 / 326.6 | **19.6 / 22.6 / 48.1** | 4.7x–6.8x |
+| **HQC-1 KeyGen** | 388.2 | **64.3** | 6.0x |
+| **HQC-1 Encaps (`PublicKey1`)** | 756.1 | **92.4** | 8.2x |
+| **HQC-1 Encaps (raw pk bytes)** | 769.7 | **122.9** | 6.3x |
+| **HQC-1 Decaps (`ExpandedSecretKey1`)** | 1,258.3 | **166.3** | 7.6x |
+| **HQC-1 DecapsFromSeed** | 1,651.9 | **240.6** | 6.9x |
+| **HQC-3 KeyGen** | 1,120.4 | **132.4** | 8.5x |
+| **HQC-3 Encaps (`PublicKey3`)** | 2,202.8 | **203.9** | 10.8x |
+| **HQC-3 Encaps (raw pk bytes)** | 2,231.2 | **248.4** | 9.0x |
+| **HQC-3 Decaps (`ExpandedSecretKey3`)** | 3,463.2 | **347.2** | 10.0x |
+| **HQC-3 DecapsFromSeed** | 4,598.9 | **506.9** | 9.1x |
+| **HQC-5 KeyGen** | 2,517.8 | **248.2** | 10.1x |
+| **HQC-5 Encaps (`PublicKey5`)** | 4,988.3 | **412.0** | 12.1x |
+| **HQC-5 Encaps (raw pk bytes)** | 5,032.6 | **491.3** | 10.2x |
+| **HQC-5 Decaps (`ExpandedSecretKey5`)** | 7,886.7 | **686.8** | 11.5x |
+| **HQC-5 DecapsFromSeed** | 10,426.2 | **973.4** | 10.7x |
+| `PolyMulMod` (HQC-1 / 3 / 5) | 351.0 / 1,053.1 / 2,428.0 | **19.9 / 58.0 / 142.7** | 17.0x–18.2x |
+| `FHT128Decode` (HQC-1 / 3 / 5) | 43.0 / 59.8 / 96.1 | **4.4 / 6.3 / 10.2** | 9.4x–9.8x |
+| `RSDecodeCT` (HQC-1 / 3 / 5) | 92.3 / 115.3 / 325.7 | **19.5 / 22.6 / 48.0** | 4.7x–6.8x |
+| `ScatterSupport` (HQC-1 / 3 / 5) | 6.45 / 12.83 / 14.36 | **3.33 / 6.24 / 7.32** | 1.9x–2.1x |
 
 ---
 

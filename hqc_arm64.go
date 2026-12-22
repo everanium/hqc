@@ -17,6 +17,9 @@ func polyXorWordsARM64(dst, src *uint64, count int)
 func scatterSupportCTARM64(words *uint64, wCount int, wIdx *uint32, bitMask *uint64, omega int)
 
 //go:noescape
+func scatterButterflyARM64(words *uint64, wCount int, bfMask *uint64, bfTag *uint32, logN, omega int)
+
+//go:noescape
 func fht128DecodeARM64(rxOut *byte, vWords *uint64, n1, mDup int)
 
 //go:noescape
@@ -496,19 +499,46 @@ func reduceCyclicFast(out, prod []uint64, wCount, nBits int) {
 	out[vWords] &= topMask
 }
 
-func dispatchScatterSupportCT(words []uint64, wIdx []uint32, bitMask []uint64) {
-	if len(words) == 0 {
+//go:noinline
+func scatterSupportARM64ButterflyBody(words []uint64, wIdx []uint32, bitMask []uint64, sc *kemScratch) {
+	if sc == nil {
+		sc = acquireKEMScratch()
+		defer releaseKEMScratch(sc, nil)
+	}
+	wCount := len(words)
+	omega := len(wIdx)
+	logN := 10
+	netN := 1024
+	if wCount <= 512 {
+		logN = 9
+		netN = 512
+	}
+	scatterCoalesceAndCompactCT(&sc.bfMask, &sc.bfTag, &sc.bfDist, wIdx, bitMask, netN)
+	scatterButterflyARM64(&words[0], wCount, &sc.bfMask[0], &sc.bfTag[0], logN, omega)
+	runtime.KeepAlive(sc)
+}
+
+func dispatchScatterSupportCT(words []uint64, wIdx []uint32, bitMask []uint64, sc *kemScratch) {
+	wCount := len(words)
+	if wCount == 0 {
 		return
 	}
-	if len(wIdx) == 0 {
+	omega := len(wIdx)
+	if omega == 0 {
 		clear(words)
 		return
 	}
 	if TierCode() == TierARM64 {
-		scatterSupportCTARM64(&words[0], len(words), &wIdx[0], &bitMask[0], len(wIdx))
+		if wCount > 32 && wCount <= 1024 && omega <= 256 {
+			scatterSupportARM64ButterflyBody(words, wIdx, bitMask, sc)
+			wipeKernelStack()
+			clobberScratchGPRs()
+			return
+		}
+		scatterSupportCTARM64(&words[0], wCount, &wIdx[0], &bitMask[0], omega)
 		return
 	}
-	scatterSupportCTPureGo(words, wIdx, bitMask)
+	scatterSupportCTPureGo(words, wIdx, bitMask, sc)
 	clobberScratchGPRs()
 }
 

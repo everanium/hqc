@@ -1270,3 +1270,308 @@ func BenchmarkRSDecodeCT(b *testing.B) {
 		})
 	}
 }
+
+func referenceDirectScatter(words []uint64, wIdx []uint32, bitMask []uint64) {
+	clear(words)
+	for w := range words {
+		wu := uint32(w)
+		var acc uint64
+		for k, idx := range wIdx {
+			if idx == wu {
+				acc |= bitMask[k]
+			}
+		}
+		words[w] = acc
+	}
+}
+
+func TestScatterSupportButterflyAdversarialAndRandomParity(t *testing.T) {
+	orig := Tier()
+	defer func() { _ = SetTier(orig) }()
+
+	tiers := AvailableTiers()
+
+	verifyCase := func(label string, wCount int, wIdx []uint32, bitMask []uint64) {
+		t.Helper()
+		want := make([]uint64, wCount)
+		got := make([]uint64, wCount)
+		referenceDirectScatter(want, wIdx, bitMask)
+
+		sc := acquireKEMScratch()
+		defer releaseKEMScratch(sc, nil)
+
+		for _, tier := range tiers {
+			if err := SetTier(tier); err != nil {
+				t.Fatalf("SetTier(%s): %v", tier, err)
+			}
+			for i := range got {
+				got[i] = 0xDEADBEEFCAFEBABE
+			}
+			dispatchScatterSupportCT(got, wIdx, bitMask, sc)
+			for i := 0; i < wCount; i++ {
+				if got[i] != want[i] {
+					t.Fatalf("[%s] %s mismatch at word %d (wCount=%d omega=%d): got %#016x, want %#016x",
+						tier, label, i, wCount, len(wIdx), got[i], want[i])
+				}
+			}
+			for i := range sc.bfMask {
+				if sc.bfMask[i] != 0 || sc.bfTag[i] != 0 {
+					t.Fatalf("[%s] %s left non-zero bfMask/bfTag at %d", tier, label, i)
+				}
+			}
+			for i := range sc.bfDist {
+				if sc.bfDist[i] != 0 {
+					t.Fatalf("[%s] %s left non-zero bfDist at %d", tier, label, i)
+				}
+			}
+		}
+
+		// Also test sc == nil standalone path in scatterSupportCTPureGo.
+		for i := range got {
+			got[i] = 0xA5A5A5A55A5A5A5A
+		}
+		scatterSupportCTPureGo(got, wIdx, bitMask, nil)
+		for i := 0; i < wCount; i++ {
+			if got[i] != want[i] {
+				t.Fatalf("[purego nil-sc] %s mismatch at word %d: got %#016x, want %#016x",
+					label, i, got[i], want[i])
+			}
+		}
+	}
+
+	// 1. Small/boundary/fallback sizes (wCount == 0, omega == 0, wCount <= 32, 512/513/1024/1025, omega > 256).
+	dispatchScatterSupportCT(nil, nil, nil, nil)
+	verifyCase("omega=0_w277", 277, nil, nil)
+	verifyCase("omega=1_word0_bit0", 277, []uint32{0}, []uint64{1})
+	verifyCase("omega=1_lastword_topbit", 901, []uint32{900}, []uint64{uint64(1) << 63})
+
+	for _, wSmall := range []int{1, 4, 17, 32, 33, 512, 513, 1024, 1025} {
+		wIdx := []uint32{0, uint32(wSmall / 2), uint32(wSmall / 2), uint32(wSmall - 1)}
+		bm := []uint64{1, 1 << 7, 1 << 42, uint64(1) << 63}
+		verifyCase("boundary_wCount", wSmall, wIdx, bm)
+	}
+
+	{
+		wIdx257 := make([]uint32, 257)
+		bm257 := make([]uint64, 257)
+		for k := 0; k < 257; k++ {
+			wIdx257[k] = uint32(k * 3)
+			bm257[k] = uint64(1) << uint(k&63)
+		}
+		verifyCase("fallback_omega257", 901, wIdx257, bm257)
+	}
+
+	// 2. Adversarial word collisions across HQC-1 (277), HQC-3 (561), and HQC-5 (901).
+	for _, tc := range []struct{ wCount, omega int }{
+		{277, 66}, {277, 75},
+		{561, 100}, {561, 114},
+		{901, 131}, {901, 149},
+	} {
+		// (a) All omega bits packed into 2-3 adjacent 64-bit words (up to 64-way word collisions).
+		for _, baseWord := range []uint32{0, uint32(tc.wCount/2 - 1), uint32(tc.wCount - 3)} {
+			wIdx := make([]uint32, tc.omega)
+			bm := make([]uint64, tc.omega)
+			for k := 0; k < tc.omega; k++ {
+				wIdx[k] = baseWord + uint32(k/64)
+				bm[k] = uint64(1) << uint(k&63)
+			}
+			verifyCase("adjacent_64way_pack", tc.wCount, wIdx, bm)
+		}
+
+		// (b) 3-way collisions across boundary words (word 0 bit 0, interior, word wCount-1 top bit).
+		{
+			wIdx := make([]uint32, tc.omega)
+			bm := make([]uint64, tc.omega)
+			for k := 0; k < tc.omega; k++ {
+				switch {
+				case k < 3:
+					wIdx[k] = 0
+					bm[k] = uint64(1) << uint(k)
+				case k >= tc.omega-3:
+					wIdx[k] = uint32(tc.wCount - 1)
+					bm[k] = uint64(1) << uint(63-(tc.omega-1-k))
+				default:
+					grp := (k - 3) / 3
+					wIdx[k] = uint32(1 + grp)
+					bm[k] = uint64(1) << uint((k*17)&63)
+				}
+			}
+			batcherSortU32CT(wIdx)
+			verifyCase("3way_boundary_collisions", tc.wCount, wIdx, bm)
+		}
+
+		// (c) All omega entries colliding on a single word (full omega-way coalescing to 1 active tag).
+		{
+			wIdx := make([]uint32, tc.omega)
+			bm := make([]uint64, tc.omega)
+			target := uint32(tc.wCount - 1)
+			for k := 0; k < tc.omega; k++ {
+				wIdx[k] = target
+				bm[k] = uint64(1) << uint(k&63)
+			}
+			verifyCase("all_in_one_word", tc.wCount, wIdx, bm)
+		}
+	}
+
+	// 3. 500 randomized sorted vectors across HQC-1, HQC-3, and HQC-5 parameters.
+	rng := uint64(0x9E3779B97F4A7C15)
+	nextU64 := func() uint64 {
+		rng ^= rng << 13
+		rng ^= rng >> 7
+		rng ^= rng << 17
+		return rng
+	}
+	suites := [][3]int{
+		{17669, 277, 75},
+		{35851, 561, 114},
+		{57637, 901, 149},
+	}
+	for trial := 0; trial < 500; trial++ {
+		st := suites[trial%len(suites)]
+		nBits, wCount, omega := st[0], st[1], st[2]
+		pos := make([]uint32, omega)
+		for k := 0; k < omega; k++ {
+			m := uint32(nBits - omega + k)
+			r := uint32(nextU64() % uint64(m+1))
+			for j := 0; j < k; j++ {
+				if pos[j] == r {
+					r = m
+					break
+				}
+			}
+			pos[k] = r
+		}
+		batcherSortU32CT(pos)
+		wIdx := make([]uint32, omega)
+		bm := make([]uint64, omega)
+		for k := 0; k < omega; k++ {
+			wIdx[k] = pos[k] >> 6
+			bm[k] = uint64(1) << uint(pos[k]&63)
+		}
+		verifyCase("random500", wCount, wIdx, bm)
+	}
+}
+
+func TestPureGoKernelAndTierBranches(t *testing.T) {
+	// 1. PureGo scatter, Karatsuba, schoolbook, and scalar helper boundary branches.
+	scatterSupportCTPureGo(nil, nil, nil, nil)
+	z8 := make([]uint64, 8)
+	z8[0] = 0xFF
+	scatterSupportCTPureGo(z8, nil, nil, nil)
+	if z8[0] != 0 {
+		t.Fatalf("omega=0 failed to clear output slice")
+	}
+
+	small7 := make([]uint64, 7)
+	scatterSupportCTPureGo(small7, []uint32{0, 5, 6}, []uint64{1, 4, 8}, nil)
+	if small7[0] != 1 || small7[5] != 4 || small7[6] != 8 {
+		t.Fatalf("small7 direct-sweep mismatch: %v", small7)
+	}
+
+	batcherSortU32CT(nil)
+	one := []uint32{99}
+	batcherSortU32CT(one)
+	if one[0] != 99 {
+		t.Fatalf("batcherSortU32CT single-element mutated value")
+	}
+
+	dstBytes := make([]byte, 8)
+	if got := copyBytesScalar(dstBytes, []byte{0xAA, 0xBB, 0xCC}); got != 3 || dstBytes[0] != 0xAA || dstBytes[2] != 0xCC {
+		t.Fatalf("copyBytesScalar short-src mismatch: got=%d dst=%x", got, dstBytes)
+	}
+
+	// Odd n > 5 branch in karatsubaMulRec.
+	var kDst [14]uint64
+	kA := [7]uint64{3, 0, 0, 0, 0, 0, 1}
+	kB := [7]uint64{2, 0, 0, 0, 0, 0, 0}
+	var kWS [64]uint64
+	karatsubaMulRec(kDst[:], kA[:], kB[:], 7, kWS[:])
+	if kDst[0] != 6 || kDst[6] != 2 {
+		t.Fatalf("karatsubaMulRec(n=7) mismatch: %x", kDst)
+	}
+
+	// polyMulModPureGo: wCount <= 16 (r == 0 and r != 0) and m > 960 (wCount = 961).
+	{
+		a2 := [2]uint64{1, 1}
+		b2 := [2]uint64{0, 1}
+		var out2 [2]uint64
+		polyMulModPureGo(out2[:], a2[:], b2[:], 2, 128)
+		if out2[0] != 1 || out2[1] != 1 {
+			t.Fatalf("polyMulModPureGo(wCount=2, nBits=128) mismatch: %x", out2)
+		}
+
+		a3 := [3]uint64{3, 0, 1}
+		b3 := [3]uint64{2, 0, 0}
+		var out3 [3]uint64
+		polyMulModPureGo(out3[:], a3[:], b3[:], 3, 131)
+		if out3[0] != 6 || out3[2] != 2 {
+			t.Fatalf("polyMulModPureGo(wCount=3, nBits=131) mismatch: %x", out3)
+		}
+
+		aLarge := make([]uint64, 961)
+		bLarge := make([]uint64, 961)
+		outLarge := make([]uint64, 961)
+		aLarge[0], aLarge[960] = 5, 1
+		bLarge[0] = 2
+		polyMulModPureGo(outLarge, aLarge, bLarge, 961, 961*64-3)
+		if outLarge[0] != 10 || outLarge[960] != 2 {
+			t.Fatalf("polyMulModPureGo(wCount=961) mismatch: [0]=%x [960]=%x", outLarge[0], outLarge[960])
+		}
+
+		// sampleFixedWeightFromXOF with omega > 160 fallback path + invalid PublicKey.Encaps guard.
+		sc := acquireKEMScratch()
+		defer releaseKEMScratch(sc, nil)
+		var xof shake256State
+		xof.write([]byte("hqc-large-omega-test"))
+		fwWords := make([]uint64, 277)
+		sampleFixedWeightFromXOF(fwWords, &xof, 17669, 165, 277, sc)
+		xof.wipe()
+
+		if _, _, err := (&PublicKey{ps: ParamSet(99)}).Encaps(); err == nil {
+			t.Fatal("expected error from invalid PublicKey.Encaps")
+		}
+	}
+
+	// 2. White-box Tier/SetTier/AvailableTiers flag combinations (purego-visible).
+	origTier := Tier()
+	origP, orig2, orig512, origARM := hasPCLMUL, hasAVX2, hasAVX512, hasARM64
+	defer func() {
+		hasPCLMUL, hasAVX2, hasAVX512, hasARM64 = origP, orig2, orig512, origARM
+		_ = SetTier(origTier)
+	}()
+
+	hasPCLMUL, hasAVX2, hasAVX512, hasARM64 = true, true, true, true
+	if av := AvailableTiers(); len(av) != 5 {
+		t.Fatalf("AvailableTiers all-true len = %d, want 5", len(av))
+	}
+	for _, tc := range []struct {
+		p, a2, a512, arm bool
+		req              string
+		wantName         string
+		wantCode         TierID
+	}{
+		{false, false, true, false, "auto", "avx512", TierAVX512},
+		{false, true, false, false, "auto", "avx2", TierAVX2},
+		{true, false, false, false, "auto", "pclmul", TierPCLMUL},
+		{false, false, false, true, "auto", "arm64", TierARM64},
+		{false, false, false, false, "auto", "purego", TierPureGo},
+		{false, false, true, false, "avx512", "avx512", TierAVX512},
+		{false, true, false, false, "avx2", "avx2", TierAVX2},
+		{true, false, false, false, "pclmul", "pclmul", TierPCLMUL},
+		{false, false, false, true, "arm64", "arm64", TierARM64},
+	} {
+		hasPCLMUL, hasAVX2, hasAVX512, hasARM64 = tc.p, tc.a2, tc.a512, tc.arm
+		if err := SetTier(tc.req); err != nil {
+			t.Fatalf("SetTier(%q) failed: %v", tc.req, err)
+		}
+		if Tier() != tc.wantName || TierCode() != tc.wantCode {
+			t.Fatalf("Tier()=(%q,%v), want (%q,%v)", Tier(), TierCode(), tc.wantName, tc.wantCode)
+		}
+	}
+	hasPCLMUL, hasAVX2, hasAVX512, hasARM64 = false, false, false, false
+	for _, unsupported := range []string{"avx512", "avx2", "pclmul", "arm64"} {
+		if err := SetTier(unsupported); err == nil {
+			t.Fatalf("expected error for unsupported tier %q", unsupported)
+		}
+	}
+}

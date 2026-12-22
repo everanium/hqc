@@ -301,8 +301,9 @@ func karatsubaMulRec(dst, a, b []uint64, n int, ws []uint64) {
 		polyMulSchoolbook(dst, a, b, n)
 		return
 	}
-	if n%3 == 0 && n >= 96 {
-		h := n / 3
+	h3 := int((uint64(n) * 0x55555556) >> 32)
+	if n >= 96 && h3*3 == n {
+		h := h3
 		a0, a1, a2 := a[:h], a[h:2*h], a[2*h:3*h]
 		b0, b1, b2 := b[:h], b[h:2*h], b[2*h:3*h]
 
@@ -357,8 +358,8 @@ func karatsubaMulRec(dst, a, b []uint64, n int, ws []uint64) {
 		return
 	}
 
-	if n%2 == 0 {
-		h := n / 2
+	if n&1 == 0 {
+		h := n >> 1
 		a0, a1 := a[:h], a[h:2*h]
 		b0, b1 := b[:h], b[h:2*h]
 
@@ -575,7 +576,74 @@ func batcherSortU32CT(a []uint32) {
 	}
 }
 
-func scatterSupportCTPureGo(words []uint64, wIdx []uint32, bitMask []uint64) {
+const bfInvalidTag = uint32(0x80000000)
+
+// scatterCoalesceAndCompactCT copies sorted (wIdx[0..omega-1], bitMask[0..omega-1])
+// into (bfTag, bfMask), coalesces adjacent equal word indices right-to-left,
+// compacts active strictly increasing entries into a prefix via LSB-first barrel
+// routing, pads [omega..netN-1] with (bfInvalidTag, 0), and scrubs bfDist.
+func scatterCoalesceAndCompactCT(bfMask *[1024]uint64, bfTag *[1024]uint32, bfDist *[256]uint32, wIdx []uint32, bitMask []uint64, netN int) {
+	omega := len(wIdx)
+	_ = bitMask[omega-1]
+
+	for k := 0; k < omega; k++ {
+		km := k & 1023
+		bfTag[km] = wIdx[k]
+		bfMask[km] = bitMask[k]
+	}
+
+	// 1. Backward adjacent-word coalescing (k = omega - 1 down to 1).
+	for k := omega - 1; k > 0; k-- {
+		k0 := (k - 1) & 1023
+		k1 := k & 1023
+		diff := bfTag[k1] ^ bfTag[k0]
+		eq := uint32((uint64(diff) - 1) >> 63)
+		m32 := -eq
+		m64 := -uint64(eq)
+		bfMask[k0] |= bfMask[k1] & m64
+		bfMask[k1] &^= m64
+		bfTag[k1] = (bfTag[k1] &^ m32) | (bfInvalidTag & m32)
+	}
+
+	// 2. Prefix hole count and LSB-first barrel stream compaction.
+	var holes uint32
+	for k := 0; k < omega; k++ {
+		inv := bfTag[k&1023] >> 31
+		valMask := -(inv ^ 1)
+		bfDist[k&255] = holes & valMask
+		holes += inv
+	}
+	for b := uint(0); (1 << (b & 31)) < omega; b++ {
+		sh := b & 31
+		step := 1 << sh
+		step32 := uint32(step)
+		for j := 0; j+step < omega; j++ {
+			j0 := j & 1023
+			js := (j + step) & 1023
+			d0 := j & 255
+			ds := (j + step) & 255
+			mv := (bfDist[ds] >> sh) & 1
+			m32 := -mv
+			m64 := -uint64(mv)
+			bfTag[j0] = (bfTag[j0] &^ m32) | (bfTag[js] & m32)
+			bfMask[j0] = (bfMask[j0] &^ m64) | (bfMask[js] & m64)
+			bfDist[d0] = (bfDist[d0] &^ m32) | ((bfDist[ds] ^ step32) & m32)
+			bfTag[js] = (bfTag[js] &^ m32) | (bfInvalidTag & m32)
+			bfMask[js] &^= m64
+			bfDist[ds] &^= m32
+		}
+	}
+
+	for k := omega; k < netN; k++ {
+		km := k & 1023
+		bfTag[km] = bfInvalidTag
+		bfMask[km] = 0
+	}
+	clear(bfDist[:omega])
+	runtime.KeepAlive(bfDist)
+}
+
+func scatterSupportDirectSweepPureGo(words []uint64, wIdx []uint32, bitMask []uint64) {
 	wCount := len(words)
 	omega := len(wIdx)
 	w := 0
@@ -613,6 +681,99 @@ func scatterSupportCTPureGo(words []uint64, wIdx []uint32, bitMask []uint64) {
 		}
 		words[w] = acc
 	}
+	_, _, _, _ = scrubGPRs(0, 0, 0, 0, 0, 0, 0, 0, 0)
+}
+
+// scatterSupportCTPureGo scatters (wIdx[0..omega-1], bitMask[0..omega-1]) into
+// words[0..len(words)-1] in constant time.
+// Requires wIdx[0..omega-1] sorted in non-decreasing order with wIdx[k] < len(words)
+// (guaranteed by batcherSortU32CT).
+func scatterSupportCTPureGo(words []uint64, wIdx []uint32, bitMask []uint64, sc *kemScratch) {
+	scatterSupportPureGoBody(words, wIdx, bitMask, sc)
+	wipeKernelStack()
+}
+
+//go:noinline
+func scatterSupportPureGoBody(words []uint64, wIdx []uint32, bitMask []uint64, sc *kemScratch) {
+	wCount := len(words)
+	if wCount == 0 {
+		return
+	}
+	omega := len(wIdx)
+	if omega == 0 {
+		clear(words)
+		return
+	}
+	_ = bitMask[omega-1]
+
+	if wCount <= 32 || wCount > 1024 || omega > 256 {
+		scatterSupportDirectSweepPureGo(words, wIdx, bitMask)
+		return
+	}
+
+	if sc == nil {
+		sc = acquireKEMScratch()
+		defer releaseKEMScratch(sc, nil)
+	}
+
+	logN := 10
+	netN := 1024
+	if wCount <= 512 {
+		logN = 9
+		netN = 512
+	}
+
+	bfMask := &sc.bfMask
+	bfTag := &sc.bfTag
+
+	scatterCoalesceAndCompactCT(bfMask, bfTag, &sc.bfDist, wIdx, bitMask, netN)
+
+	// 3. MSB-to-LSB Nassimi-Sahni monotone butterfly expansion.
+	for b := logN; b > 0; b-- {
+		s := uint(b-1) & 31
+		half := 1 << s
+		step := half << 1
+		if half >= omega {
+			for base := 0; base < netN; base += step {
+				for j := base; j < base+omega; j++ {
+					jm := j & 1023
+					um := (j + half) & 1023
+					tj := bfTag[jm]
+					sw := (tj >> (s & 31)) & 1
+					m32 := -sw
+					m64 := -uint64(sw)
+					mj := bfMask[jm]
+					bfTag[um] = (bfInvalidTag &^ m32) | (tj & m32)
+					bfMask[um] = mj & m64
+					bfTag[jm] = (tj &^ m32) | (bfInvalidTag & m32)
+					bfMask[jm] = mj &^ m64
+				}
+			}
+		} else {
+			for base := 0; base < netN; base += step {
+				for j := base; j < base+half; j++ {
+					jm := j & 1023
+					um := (j + half) & 1023
+					tj := bfTag[jm]
+					tu := bfTag[um]
+					sw := ((tj >> (s & 31)) | ^((tu >> 31) | (tu >> (s & 31)))) & 1
+					m32 := -sw
+					m64 := -uint64(sw)
+					dt := (tj ^ tu) & m32
+					dm := (bfMask[jm] ^ bfMask[um]) & m64
+					bfTag[jm] = tj ^ dt
+					bfTag[um] = tu ^ dt
+					bfMask[jm] ^= dm
+					bfMask[um] ^= dm
+				}
+			}
+		}
+	}
+
+	copy(words, bfMask[:wCount])
+	clear(bfMask[:netN])
+	clear(bfTag[:netN])
+	runtime.KeepAlive(sc)
 	_, _, _, _ = scrubGPRs(0, 0, 0, 0, 0, 0, 0, 0, 0)
 }
 
@@ -824,7 +985,11 @@ func rsDecodeCTBody(msgOut, rx []byte, n1, k, delta int) uint32 {
 	var rootsFound uint32
 	var denZero uint32
 	for u := 0; u < n1; u++ {
-		xInv := rsAlphaPow[(255-(u%255))%255]
+		idx := 0
+		if u > 0 {
+			idx = 255 - u
+		}
+		xInv := rsAlphaPow[idx]
 		var evalC byte
 		for i := delta; i >= 0; i-- {
 			evalC = gf256MulCT(evalC, xInv) ^ cPoly[i]

@@ -43,8 +43,8 @@ func TestAMD64InternalHelpersCoverage(t *testing.T) {
 		t.Fatalf("reduceCyclicFast r==0 got %x, want 0xff", out4[0])
 	}
 
-	dispatchScatterSupportCT(nil, nil, nil)
-	dispatchScatterSupportCT(out4[:], nil, nil)
+	dispatchScatterSupportCT(nil, nil, nil, nil)
+	dispatchScatterSupportCT(out4[:], nil, nil, nil)
 
 	var polyOut, polyA, polyB [32]uint64
 	polyA[0], polyB[0] = 3, 5
